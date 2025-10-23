@@ -205,6 +205,28 @@ Methods:
 - figure(computed_traces=None): Return a figure object compatible with plotly.graph_objects.
     """
 
+    def _get_clusters(self):
+        """Cluster the data according to the specified dimensions.
+
+        Returns:
+        - tuple: The linkage matrices for the columns and/or rows.
+        """
+
+        Zcol = None
+        Zrow = None
+
+        # cluster along columns
+        if self._cluster in ["col", "all"]:
+            tmp = np.transpose(self._data)
+            dcol = self._dist_fun(tmp, metric=self._col_dist)
+            Zcol = self._link_fun(dcol, optimal_ordering=self._optimal_leaf_order)
+        # cluster along rows only if 'all' is selected
+        if self._cluster in ["row", "all"]:
+            drow = self._dist_fun(self._data, metric=self._row_dist)
+            Zrow = self._link_fun(drow, optimal_ordering=self._optimal_leaf_order)
+
+        return (Zcol, Zrow)
+
     def __init__(
         self,
         data,
@@ -359,6 +381,219 @@ Methods:
             self._data = np.log2(self._data)
         if standardize in ["row", "column"]:
             self._data = self._scale(standardize)
+
+    def _scale(self, dim):
+        """Return standardized data based on user parameters.
+
+        Parameters:
+        - dim (string): The dimension, row or column, to standardize across.
+
+        Returns:
+        - ndarray: An array containing the standardized data.
+        """
+
+        std = np.zeros(self._data.shape)
+
+        if dim == "row":
+            std = scipy.stats.zscore(self._data, axis=1)
+        elif dim == "column":
+            std = scipy.stats.zscore(self._data, axis=0)
+
+        return std
+
+    def _compute_clustered_data(self):
+        """Get the traces that need to be plotted for the row and column
+        dendrograms, and update the ordering of the 2D data array,
+        row labels, and column labels to match the reordered
+        dendrogram leaves.
+
+        Returns:
+        - dict: A dictionary containing entries for the row and column
+        dendrogram traces.
+        - ndarray: The original 2D data array that has been reordered to
+        match the ordering of the row and column dendrogram leaves.
+        - list: A list of the row labels that have been reordered to match
+        the ordering of the row dendrogram leaves.
+        - list: a list of the column labels that have been reordered to match
+        the ordering of the column dendrogram leaves.
+        """
+
+        # initialize return dict
+        trace_list = {"col": [], "row": []}
+
+        clustered_column_ids = self._column_ids
+        clustered_row_ids = self._row_ids
+
+        # cluster the data and calculate dendrogram
+
+        # allow referring to protected member
+        # pylint: disable=W0212
+        # columns
+        if self._cluster in ["col", "all"]:
+            cols_dendro = ff._dendrogram._Dendrogram(
+                np.transpose(self._data),
+                orientation="bottom",
+                labels=self._column_ids,
+                # TODO: How does colormap work?
+                # colorscale=self._color_map["cols"],
+                distfun=lambda X: self._dist_fun(X, metric=self._col_dist),
+                linkagefun=lambda d: self._link_fun(
+                    d, optimal_ordering=self._optimal_leaf_order
+                ),
+                color_threshold=self._color_threshold["col"],
+            )
+            clustered_column_ids = cols_dendro.labels
+            trace_list["col"] = cols_dendro.data
+
+        # rows
+        if self._cluster in ["row", "all"]:
+            rows_dendro = ff._dendrogram._Dendrogram(
+                self._data,
+                orientation="right",
+                labels=self._row_ids,
+                # TODO: How does colormap work?
+                # colorscale=self._color_map,
+                distfun=lambda X: self._dist_fun(X, metric=self._row_dist),
+                linkagefun=lambda d: self._link_fun(
+                    d, optimal_ordering=self._optimal_leaf_order
+                ),
+                color_threshold=self._color_threshold["row"],
+            )
+            clustered_row_ids = rows_dendro.labels
+            trace_list["row"] = rows_dendro.data
+        # pylint: enable=W0212
+
+        # now, we need to rearrange the data array to fit the labels
+
+        # first get reordered indices
+        rl_indices = [self._row_ids.index(r) for r in clustered_row_ids]
+        cl_indices = [self._column_ids.index(c) for c in clustered_column_ids]
+
+        # modify the data here; first shuffle rows,
+        # then transpose and shuffle columns,
+        # then transpose again
+        clustered_data = self._data[rl_indices].T[cl_indices].T
+
+        return trace_list, clustered_data, clustered_row_ids, clustered_column_ids
+
+    def _sort_traces(self, rdt, cdt):
+        """Sort row dendrogram clusters and column dendrogram clusters
+        so that the background trace (above threshold) is trace 0
+        and all other traces are ordered top-to-bottom (row dendrogram)
+        or left-to-right (column dendrogram).
+
+        Parameters:
+        - rdt (list[dict]): The row dendrogram cluster traces.
+        - cdt (list[dict]): The column dendrogram cluster traces.
+
+        Returns:
+        - tuple: The sorted row dendrogram clusters and column
+            dendrogram clusters.
+        """
+
+        tmp_rdt = []
+        tmp_cdt = []
+
+        if len(rdt) > 0:
+            # first, find background trace: (max 'x')
+            rdt.sort(key=lambda t: -1 * max(list(t["x"])))
+            tmp_rdt.append(rdt[0])
+            # then, sort top-to-bottom
+            r = rdt[1:]
+            r.sort(key=lambda t: -1 * min(list(t["y"])))
+            tmp_rdt += r
+        if len(cdt) > 0:
+            # background trace has max 'y'
+            cdt.sort(key=lambda t: -1 * max(list(t["y"])))
+            tmp_cdt.append(cdt[0])
+            # sort left to right
+            c = cdt[1:]
+            c.sort(key=lambda t: min(list(t["x"])))
+            tmp_cdt += c
+
+        return (tmp_rdt, tmp_cdt)
+
+    def _group_label_traces(self, row_clusters, col_clusters):
+        """Calculate the traces and annotations that correspond to group
+        labels.
+
+        Parameters:
+        - row_clusters (list[dict]): List of all row traces (each
+            trace corresponds to a cluster)
+        - col_clusters (list[dict]): List of all column traces (each
+            trace corresponds to a cluster)
+
+        Returns:
+        - tuple: The row label traces, column label traces, row group
+            annotations, and column group annotations.
+        """
+
+        row_group_labels = []
+        col_group_labels = []
+
+        row_annotations = []
+        col_annotations = []
+
+        for rgm in self._row_group_marker:
+            if len(row_clusters) == 0:
+                break
+            if rgm["group"] >= len(row_clusters):
+                continue
+            # get upper and lower bounds of group
+            ymin = min(row_clusters[rgm["group"]]["y"])
+            ymax = max(row_clusters[rgm["group"]]["y"])
+            trace = go.Scatter(
+                x=[0, 0],
+                y=[ymin, ymax],
+                mode="lines",
+                line=dict(width=6, color=rgm["color"]),
+                marker=dict(size=0),
+                hoverinfo="none",
+            )
+            row_group_labels.append(trace)
+            row_annotations.append(
+                dict(
+                    x=0.5,
+                    y=1 / 2 * (ymin + ymax),
+                    xref="x6",
+                    yref="y6",
+                    text=rgm["annotation"],
+                    font=self._annotation_font,
+                    showarrow=False,
+                    xanchor="left",
+                )
+            )
+
+        for cgm in self._col_group_marker:
+            if len(col_clusters) == 0:
+                break
+            if cgm["group"] >= len(col_clusters):
+                continue
+            # get leftmost and rightmost bounds of group
+            xmin = min(col_clusters[cgm["group"]]["x"])
+            xmax = max(col_clusters[cgm["group"]]["x"])
+            trace = go.Scatter(
+                x=[xmin, xmax],
+                y=[0, 0],
+                mode="lines",
+                line=dict(width=6, color=cgm["color"]),
+                marker=dict(size=0),
+                hoverinfo="none",
+            )
+            col_group_labels.append(trace)
+            col_annotations.append(
+                dict(
+                    x=1 / 2 * (xmin + xmax),
+                    y=-0.5,
+                    xref="x8",
+                    yref="y8",
+                    text=cgm["annotation"],
+                    font=self._annotation_font,
+                    showarrow=False,
+                )
+            )
+
+        return (row_group_labels, col_group_labels, row_annotations, col_annotations)
 
     def figure(self, computed_traces=None):
         """Return a figure object compatible with plotly.graph_objects.
@@ -714,238 +949,3 @@ Methods:
         }
 
         return (fig, computed_traces, cluster_curve_numbers)
-
-    def _scale(self, dim):
-        """Return standardized data based on user parameters.
-
-        Parameters:
-        - dim (string): The dimension, row or column, to standardize across.
-
-        Returns:
-        - ndarray: An array containing the standardized data.
-        """
-
-        std = np.zeros(self._data.shape)
-
-        if dim == "row":
-            std = scipy.stats.zscore(self._data, axis=1)
-        elif dim == "column":
-            std = scipy.stats.zscore(self._data, axis=0)
-
-        return std
-
-    def _get_clusters(self):
-        """Cluster the data according to the specified dimensions.
-
-        Returns:
-        - tuple: The linkage matrices for the columns and/or rows.
-        """
-
-        Zcol = None
-        Zrow = None
-
-        # cluster along columns
-        if self._cluster in ["col", "all"]:
-            tmp = np.transpose(self._data)
-            dcol = self._dist_fun(tmp, metric=self._col_dist)
-            Zcol = self._link_fun(dcol, optimal_ordering=self._optimal_leaf_order)
-        # cluster along rows only if 'all' is selected
-        if self._cluster in ["row", "all"]:
-            drow = self._dist_fun(self._data, metric=self._row_dist)
-            Zrow = self._link_fun(drow, optimal_ordering=self._optimal_leaf_order)
-
-        return (Zcol, Zrow)
-
-    def _compute_clustered_data(self):
-        """Get the traces that need to be plotted for the row and column
-        dendrograms, and update the ordering of the 2D data array,
-        row labels, and column labels to match the reordered
-        dendrogram leaves.
-
-        Returns:
-        - dict: A dictionary containing entries for the row and column
-        dendrogram traces.
-        - ndarray: The original 2D data array that has been reordered to
-        match the ordering of the row and column dendrogram leaves.
-        - list: A list of the row labels that have been reordered to match
-        the ordering of the row dendrogram leaves.
-        - list: a list of the column labels that have been reordered to match
-        the ordering of the column dendrogram leaves.
-        """
-
-        # initialize return dict
-        trace_list = {"col": [], "row": []}
-
-        clustered_column_ids = self._column_ids
-        clustered_row_ids = self._row_ids
-
-        # cluster the data and calculate dendrogram
-
-        # allow referring to protected member
-        # pylint: disable=W0212
-        # columns
-        if self._cluster in ["col", "all"]:
-            cols_dendro = ff._dendrogram._Dendrogram(
-                np.transpose(self._data),
-                orientation="bottom",
-                labels=self._column_ids,
-                # TODO: How does colormap work?
-                # colorscale=self._color_map["cols"],
-                distfun=lambda X: self._dist_fun(X, metric=self._col_dist),
-                linkagefun=lambda d: self._link_fun(
-                    d, optimal_ordering=self._optimal_leaf_order
-                ),
-                color_threshold=self._color_threshold["col"],
-            )
-            clustered_column_ids = cols_dendro.labels
-            trace_list["col"] = cols_dendro.data
-
-        # rows
-        if self._cluster in ["row", "all"]:
-            rows_dendro = ff._dendrogram._Dendrogram(
-                self._data,
-                orientation="right",
-                labels=self._row_ids,
-                # TODO: How does colormap work?
-                # colorscale=self._color_map,
-                distfun=lambda X: self._dist_fun(X, metric=self._row_dist),
-                linkagefun=lambda d: self._link_fun(
-                    d, optimal_ordering=self._optimal_leaf_order
-                ),
-                color_threshold=self._color_threshold["row"],
-            )
-            clustered_row_ids = rows_dendro.labels
-            trace_list["row"] = rows_dendro.data
-        # pylint: enable=W0212
-
-        # now, we need to rearrange the data array to fit the labels
-
-        # first get reordered indices
-        rl_indices = [self._row_ids.index(r) for r in clustered_row_ids]
-        cl_indices = [self._column_ids.index(c) for c in clustered_column_ids]
-
-        # modify the data here; first shuffle rows,
-        # then transpose and shuffle columns,
-        # then transpose again
-        clustered_data = self._data[rl_indices].T[cl_indices].T
-
-        return trace_list, clustered_data, clustered_row_ids, clustered_column_ids
-
-    def _sort_traces(self, rdt, cdt):
-        """Sort row dendrogram clusters and column dendrogram clusters
-        so that the background trace (above threshold) is trace 0
-        and all other traces are ordered top-to-bottom (row dendrogram)
-        or left-to-right (column dendrogram).
-
-        Parameters:
-        - rdt (list[dict]): The row dendrogram cluster traces.
-        - cdt (list[dict]): The column dendrogram cluster traces.
-
-        Returns:
-        - tuple: The sorted row dendrogram clusters and column
-            dendrogram clusters.
-        """
-
-        tmp_rdt = []
-        tmp_cdt = []
-
-        if len(rdt) > 0:
-            # first, find background trace: (max 'x')
-            rdt.sort(key=lambda t: -1 * max(list(t["x"])))
-            tmp_rdt.append(rdt[0])
-            # then, sort top-to-bottom
-            r = rdt[1:]
-            r.sort(key=lambda t: -1 * min(list(t["y"])))
-            tmp_rdt += r
-        if len(cdt) > 0:
-            # background trace has max 'y'
-            cdt.sort(key=lambda t: -1 * max(list(t["y"])))
-            tmp_cdt.append(cdt[0])
-            # sort left to right
-            c = cdt[1:]
-            c.sort(key=lambda t: min(list(t["x"])))
-            tmp_cdt += c
-
-        return (tmp_rdt, tmp_cdt)
-
-    def _group_label_traces(self, row_clusters, col_clusters):
-        """Calculate the traces and annotations that correspond to group
-        labels.
-
-        Parameters:
-        - row_clusters (list[dict]): List of all row traces (each
-            trace corresponds to a cluster)
-        - col_clusters (list[dict]): List of all column traces (each
-            trace corresponds to a cluster)
-
-        Returns:
-        - tuple: The row label traces, column label traces, row group
-            annotations, and column group annotations.
-        """
-
-        row_group_labels = []
-        col_group_labels = []
-
-        row_annotations = []
-        col_annotations = []
-
-        for rgm in self._row_group_marker:
-            if len(row_clusters) == 0:
-                break
-            if rgm["group"] >= len(row_clusters):
-                continue
-            # get upper and lower bounds of group
-            ymin = min(row_clusters[rgm["group"]]["y"])
-            ymax = max(row_clusters[rgm["group"]]["y"])
-            trace = go.Scatter(
-                x=[0, 0],
-                y=[ymin, ymax],
-                mode="lines",
-                line=dict(width=6, color=rgm["color"]),
-                marker=dict(size=0),
-                hoverinfo="none",
-            )
-            row_group_labels.append(trace)
-            row_annotations.append(
-                dict(
-                    x=0.5,
-                    y=1 / 2 * (ymin + ymax),
-                    xref="x6",
-                    yref="y6",
-                    text=rgm["annotation"],
-                    font=self._annotation_font,
-                    showarrow=False,
-                    xanchor="left",
-                )
-            )
-
-        for cgm in self._col_group_marker:
-            if len(col_clusters) == 0:
-                break
-            if cgm["group"] >= len(col_clusters):
-                continue
-            # get leftmost and rightmost bounds of group
-            xmin = min(col_clusters[cgm["group"]]["x"])
-            xmax = max(col_clusters[cgm["group"]]["x"])
-            trace = go.Scatter(
-                x=[xmin, xmax],
-                y=[0, 0],
-                mode="lines",
-                line=dict(width=6, color=cgm["color"]),
-                marker=dict(size=0),
-                hoverinfo="none",
-            )
-            col_group_labels.append(trace)
-            col_annotations.append(
-                dict(
-                    x=1 / 2 * (xmin + xmax),
-                    y=-0.5,
-                    xref="x8",
-                    yref="y8",
-                    text=cgm["annotation"],
-                    font=self._annotation_font,
-                    showarrow=False,
-                )
-            )
-
-        return (row_group_labels, col_group_labels, row_annotations, col_annotations)
