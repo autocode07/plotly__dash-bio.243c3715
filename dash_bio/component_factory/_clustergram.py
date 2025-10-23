@@ -859,7 +859,7 @@ Methods:
             tmp_rdt += r
         if len(cdt) > 0:
             # background trace has max 'y'
-            cdt.sort(key=lambda t: -1 * max(list(t["y"])))
+            cdt.sort(key=lambda t: max(list(t["y"])) * -1)
             tmp_cdt.append(cdt[0])
             # sort left to right
             c = cdt[1:]
